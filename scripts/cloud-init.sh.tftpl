@@ -1,0 +1,292 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+LOG="/var/log/stealth-vpn-setup.log"
+exec > >(tee -a "$LOG") 2>&1
+
+SNI_DOMAIN="${sni_domain}"
+VPN_PORT="${vpn_port}"
+SETUP_PORT="${setup_page_port}"
+SETUP_TOKEN="${setup_token}"
+PROFILE_NAME="${profile_name}"
+
+echo "=== [1/6] Opening Ubuntu firewall (iptables) ==="
+iptables -I INPUT 1 -p tcp --dport "$VPN_PORT" -j ACCEPT
+iptables -I INPUT 1 -p tcp --dport "$SETUP_PORT" -j ACCEPT
+netfilter-persistent save || true
+
+echo "=== [2/6] Enabling TCP BBR congestion control ==="
+cat << 'EOF' > /etc/sysctl.d/99-bbr.conf
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+EOF
+sysctl --system || true
+
+echo "=== [3/6] Installing dependencies and Xray-core ==="
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y
+apt-get install -y curl openssl python3 python3-qrcode python3-pil
+bash -c "$(curl -L https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ install
+
+echo "=== [4/6] Generating fresh VLESS + Reality keys ==="
+UUID=$(xray uuid)
+SHORT_ID=$(openssl rand -hex 8)
+KEY_OUTPUT=$(xray x25519)
+
+# Handle both legacy ("Private key:" / "Public key:") and newer ("PrivateKey:" / "Password:" / "Password (PublicKey):") outputs
+PRIVATE_KEY=$(echo "$KEY_OUTPUT" | awk -F': ' '/Private[ _]?[Kk]ey/ {print $2; exit}' | tr -d '[:space:]')
+PUBLIC_KEY=$(echo "$KEY_OUTPUT" | awk -F': ' '/Public[ _]?[Kk]ey|^Password/ {print $2; exit}' | tr -d '[:space:]')
+
+if [ -z "$PRIVATE_KEY" ] || [ -z "$PUBLIC_KEY" ]; then
+  echo "ERROR: Failed to parse xray x25519 output:"
+  echo "$KEY_OUTPUT"
+  exit 1
+fi
+
+PUBLIC_IP=$(curl -4 -fsSL --max-time 10 https://api.ipify.org || curl -4 -fsSL --max-time 10 https://ifconfig.me)
+
+echo "=== [5/6] Writing Xray VLESS + Reality config ==="
+cat << EOF > /usr/local/etc/xray/config.json
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "listen": "0.0.0.0",
+      "port": $VPN_PORT,
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          {
+            "id": "$UUID",
+            "flow": "xtls-rprx-vision"
+          }
+        ],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "reality",
+        "realitySettings": {
+          "show": false,
+          "dest": "$SNI_DOMAIN:443",
+          "xver": 0,
+          "serverNames": ["$SNI_DOMAIN"],
+          "privateKey": "$PRIVATE_KEY",
+          "shortIds": ["$SHORT_ID"]
+        }
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": ["http", "tls", "quic"]
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "protocol": "freedom",
+      "tag": "direct"
+    }
+  ]
+}
+EOF
+
+systemctl enable xray
+systemctl restart xray
+
+VLESS_LINK="vless://$UUID@$PUBLIC_IP:$VPN_PORT?type=tcp&security=reality&pbk=$PUBLIC_KEY&fp=chrome&sni=$SNI_DOMAIN&sid=$SHORT_ID&spx=%2F&flow=xtls-rprx-vision#$PROFILE_NAME"
+
+# Save locally for SSH fallback
+cat << EOF > /root/stealth-vpn-link.txt
+Server IP: $PUBLIC_IP
+Port: $VPN_PORT
+SNI: $SNI_DOMAIN
+VLESS Link:
+$VLESS_LINK
+EOF
+chmod 600 /root/stealth-vpn-link.txt
+
+echo "=== [6/6] Launching temporary 30-minute QR setup page ==="
+mkdir -p /opt/stealth-vpn-setup
+python3 - << PYEOF
+import base64, io, html, os
+import qrcode
+
+link = """$VLESS_LINK""".strip()
+img = qrcode.make(link)
+buf = io.BytesIO()
+img.save(buf, format="PNG")
+qr_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+page = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Your Stealth VPN is Ready</title>
+  <style>
+    body {{
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #0f1117;
+      color: #f3f4f6;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 100vh;
+      margin: 0;
+      padding: 20px;
+      box-sizing: border-box;
+    }}
+    .card {{
+      background: #1a1d27;
+      border: 1px solid #2c3142;
+      border-radius: 16px;
+      padding: 28px;
+      max-width: 460px;
+      width: 100%;
+      text-align: center;
+      box-shadow: 0 20px 50px rgba(0,0,0,0.45);
+    }}
+    h1 {{ margin: 0 0 8px; font-size: 22px; }}
+    p {{ color: #a1a7b8; font-size: 14px; line-height: 1.5; margin: 8px 0 18px; }}
+    .qr {{
+      background: #ffffff;
+      padding: 12px;
+      border-radius: 12px;
+      display: inline-block;
+      margin-bottom: 18px;
+    }}
+    .qr img {{ width: 220px; height: 220px; display: block; }}
+    textarea {{
+      width: 100%;
+      height: 84px;
+      background: #11131a;
+      color: #8be9a8;
+      border: 1px solid #2c3142;
+      border-radius: 10px;
+      padding: 10px;
+      font-family: monospace;
+      font-size: 12px;
+      box-sizing: border-box;
+      resize: none;
+    }}
+    button {{
+      margin-top: 12px;
+      width: 100%;
+      padding: 12px;
+      border: none;
+      border-radius: 10px;
+      background: #22c55e;
+      color: #071b0e;
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+    }}
+    button.secondary {{
+      background: #2c3142;
+      color: #f3f4f6;
+      margin-top: 8px;
+    }}
+    .note {{ font-size: 12px; color: #f59e0b; margin-top: 16px; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Your Stealth VPN is Live!</h1>
+    <p>Scan this QR code in <strong>Hiddify</strong> (Android/iOS/Mac/Windows) or <strong>V2Box</strong> (iOS/Mac), or copy the link below.</p>
+    <div class="qr"><img src="data:image/png;base64,{qr_b64}" alt="VLESS QR Code" /></div>
+    <textarea id="link" readonly>{html.escape(link)}</textarea>
+    <button onclick="copyLink()">Copy VLESS Link</button>
+    <button class="secondary" onclick="lockServer()">Done — Close This Page Forever</button>
+    <p class="note">For security, this setup page automatically shuts down after 30 minutes.</p>
+  </div>
+  <script>
+    function copyLink() {{
+      const el = document.getElementById('link');
+      el.select();
+      navigator.clipboard.writeText(el.value);
+      alert('Copied! Paste it into Hiddify or V2Box.');
+    }}
+    async function lockServer() {{
+      try {{ await fetch(window.location.pathname + '/close', {{ method: 'POST' }}); }} catch (e) {{}}
+      document.body.innerHTML = '<div style="text-align:center;color:#f3f4f6;font-family:sans-serif;padding:40px;"><h2>Page Closed & Locked</h2><p>Your VPN continues running on port {html.escape("$VPN_PORT")}.</p></div>';
+    }}
+  </script>
+</body>
+</html>
+"""
+
+with open("/opt/stealth-vpn-setup/index.html", "w", encoding="utf-8") as f:
+    f.write(page)
+PYEOF
+
+cat << EOF > /opt/stealth-vpn-setup/server.py
+import http.server, os, subprocess, threading
+
+TOKEN = "$SETUP_TOKEN"
+PORT = int("$SETUP_PORT")
+HTML_PATH = "/opt/stealth-vpn-setup/index.html"
+
+def shutdown_and_lock(server):
+    try:
+        subprocess.run(["iptables", "-D", "INPUT", "-p", "tcp", "--dport", str(PORT), "-j", "ACCEPT"], check=False)
+        subprocess.run(["netfilter-persistent", "save"], check=False)
+    except Exception:
+        pass
+    try:
+        os.remove(HTML_PATH)
+    except Exception:
+        pass
+    server.shutdown()
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        return
+
+    def do_GET(self):
+        if self.path.rstrip("/") == f"/{TOKEN}":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            with open(HTML_PATH, "rb") as f:
+                self.wfile.write(f.read())
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_POST(self):
+        if self.path.rstrip("/") == f"/{TOKEN}/close":
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"closed")
+            threading.Thread(target=shutdown_and_lock, args=(self.server,), daemon=True).start()
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+server = http.server.ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+timer = threading.Timer(1800, shutdown_and_lock, args=(server,))
+timer.daemon = True
+timer.start()
+server.serve_forever()
+EOF
+
+cat << 'EOF' > /etc/systemd/system/stealth-vpn-setup.service
+[Unit]
+Description=Temporary One-Time QR Setup Page for Stealth VPN
+After=network-online.target xray.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/stealth-vpn-setup/server.py
+Restart=no
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl start stealth-vpn-setup.service
+
+echo "=== Setup complete! ==="

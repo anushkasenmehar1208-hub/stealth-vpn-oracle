@@ -1,0 +1,73 @@
+title: "1-Click Stealth VPN (VLESS + Reality)"
+description: "Deploy your own private, DPI-resistant VLESS + Reality VPN on an Oracle Cloud Always Free VM — zero Terminal required."
+schemaVersion: 1.1.0
+version: "1.0.0"
+locale: "en"
+
+variableGroups:
+  - title: "General Settings"
+    visible: true
+    variables:
+      - compartment_ocid
+      - instance_name
+      - instance_shape
+      - sni_domain
+
+  - title: "Hidden Defaults"
+    visible: false
+    variables:
+      - tenancy_ocid
+      - region
+      - vpn_port
+      - setup_page_port
+
+variables:
+  compartment_ocid:
+    type: oci:identity:compartment:id
+    title: "Compartment"
+    description: "Where to create your VPN server (leave default root if unsure)."
+    required: true
+
+  instance_name:
+    type: string
+    title: "Server Name"
+    default: "stealth-vpn"
+    required: true
+
+  instance_shape:
+    type: enum
+    title: "Server Size (Always Free)"
+    default: "VM.Standard.E2.1.Micro"
+    enum:
+      - "VM.Standard.E2.1.Micro"
+    required: true
+
+  sni_domain:
+    type: enum
+    title: "Disguise Website (SNI)"
+    description: "Your VPN traffic blends in to look like normal HTTPS visits to this site."
+    default: "www.microsoft.com"
+    enum:
+      - "www.microsoft.com"
+      - "www.apple.com"
+      - "www.cloudflare.com"
+      - "www.amazon.com"
+    required: true
+
+  tenancy_ocid:
+    type: oci:identity:tenancy:id
+    required: true
+
+  region:
+    type: oci:identity:region:name
+    required: true
+
+  vpn_port:
+    type: integer
+    default: 443
+    required: true
+
+  setup_page_port:
+    type: integer
+    default: 8080
+    required: true
